@@ -54,8 +54,13 @@ class RerunState:
             fh.write(line)
 
     def write_result(self, result: dict[str, Any]) -> None:
+        # 整行（含换行）写入并 fsync：换行是“该记录已完整落盘”的提交标记。
+        # 子进程被强杀时，最多留下一条没有换行的半条记录，读取侧会忽略它。
+        line = json.dumps(result, ensure_ascii=False) + "\n"
         with self.shard.open("a", encoding="utf-8") as fh:
-            fh.write(json.dumps(result, ensure_ascii=False) + "\n")
+            fh.write(line)
+            fh.flush()
+            os.fsync(fh.fileno())
 
 
 _STATE: RerunState | None = None

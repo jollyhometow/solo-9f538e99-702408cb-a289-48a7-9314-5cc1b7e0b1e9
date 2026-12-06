@@ -42,7 +42,16 @@ def _round_id_or_404(round_id: str | None) -> str:
 
 def _snapshot(round_id: str) -> dict[str, Any]:
     meta = store.load_round(round_id)
-    results = store.merged_results(round_id)
+    scan = store.scan_shards(round_id)
+    results = scan["results"]
+    anomalies = {
+        "partial_records": scan["partial_records"],
+        "invalid_records": scan["invalid_records"],
+        "partial_shards": sorted({p["shard"] for p in scan["partial_records"]}),
+        "invalid_shards": sorted({i["shard"] for i in scan["invalid_records"]}),
+        "has_anomalies": bool(scan["partial_records"] or scan["invalid_records"]),
+        "resume_blocked": bool(scan["invalid_records"]),
+    }
     all_ids = store.load_collection(round_id)
     finalized_ids = set(results.keys())
     pending = [nid for nid in all_ids if nid not in finalized_ids]
@@ -89,6 +98,7 @@ def _snapshot(round_id: str) -> dict[str, Any]:
         },
         "last_process": last,
         "results": [results[nid] for nid in sorted(results)],
+        "shard_anomalies": anomalies,
         "events": store.read_events(round_id),
     }
 
@@ -151,6 +161,8 @@ def list_rounds() -> dict[str, Any]:
                 "counts": snap["counts"],
                 "process_count": snap["process_count"],
                 "teardown_waiting": snap["teardown_waiting"],
+                "partial_shards": snap["shard_anomalies"]["partial_shards"],
+                "invalid_shards": snap["shard_anomalies"]["invalid_shards"],
             }
         )
     return {"rounds": items, "latest": store.latest_round_id()}
@@ -192,6 +204,11 @@ def round_report(round_id: str) -> dict[str, Any]:
         ],
         "pending_node_ids": snap["pending_node_ids"],
         "teardown_waiting": snap["teardown_waiting"],
+        "partial_records": snap["shard_anomalies"]["partial_records"],
+        "partial_shards": snap["shard_anomalies"]["partial_shards"],
+        "invalid_records": snap["shard_anomalies"]["invalid_records"],
+        "invalid_shards": snap["shard_anomalies"]["invalid_shards"],
+        "resume_blocked": snap["shard_anomalies"]["resume_blocked"],
         "generated_at": utc_now(),
     }
 

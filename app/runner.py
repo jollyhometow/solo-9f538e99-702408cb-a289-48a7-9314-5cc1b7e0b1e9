@@ -90,6 +90,17 @@ class Runner:
             meta = self.store.load_round(round_id)
             if meta["state"] == "running" or self.is_process_alive(round_id):
                 raise RunnerError("旧的测试进程尚未退出，不能续跑")
+
+            # 已换行的记录若无法解析成有效用例结果，说明分片损坏：拒绝续跑，
+            # 避免把坏数据当成“无结果”重复执行。半条（无换行）记录不影响。
+            anomalies = self.store.shard_anomalies(round_id)
+            if anomalies["invalid_records"]:
+                shards = "、".join(sorted(set(anomalies["invalid_shards"])))
+                raise RunnerError(
+                    f"结果分片存在已换行但无法解析的记录（{shards}），"
+                    "已拒绝该轮续跑，请保留分片排查"
+                )
+
             if meta["state"] == "completed":
                 raise RunnerError("该轮次已完成，无需续跑")
 
@@ -260,26 +271,45 @@ class Runner:
         ).start()
 
     def _watch(self, handle: ProcessHandle, log_fh) -> None:
-        rc = handle.proc.wait()
-        handle.exit_code = rc
-        handle.finished_at = utc_now()
-        log_fh.close()
+        try:
+            rc = handle.proc.wait()
+            handle.exit_code = rc
+            handle.finished_at = utc_now()
+        except Exception as exc:  # noqa: BLE001 - 连 wait 都失败也要结算
+            handle.finished_at = utc_now()
+            self._settle_fallback(handle, exc)
+            return
+        finally:
+            log_fh.close()
+        # 子进程已退出：无论后续读取分片是否遇到异常，都必须结算轮次状态，
+        # 不能因为分片异常而让轮次永远停在 running。
+        try:
+            self._settle(handle)
+        except Exception as exc:  # noqa: BLE001 - 结算失败也要落一个可查询的终态
+            self._settle_fallback(handle, exc)
+
+    def _settle(self, handle: ProcessHandle) -> None:
         with self._lock:
             meta = self.store.load_round(handle.round_id)
             results = self.store.merged_results(handle.round_id)
+            anomalies = self.store.shard_anomalies(handle.round_id)
             total = int(meta.get("total", 0))
             self.store.append_event(
                 handle.round_id,
                 {
                     "event": "process_exited",
                     "seq": handle.seq,
-                    "exit_code": rc,
+                    "exit_code": handle.exit_code,
                     "aborted": handle.aborted,
                     "finalized_now": len(results),
+                    "partial_shards": anomalies["partial_shards"],
+                    "invalid_shards": anomalies["invalid_shards"],
                 },
             )
             if not handle.aborted:
                 if total and len(results) >= total:
+                    # 全部用例都有定案结果即算完成；pytest 有用例失败时
+                    # 退出码为 1 属正常，不能据此判为异常
                     meta["state"] = "completed"
                 else:
                     # 未被人工中止却没跑全：进程异常，等待续跑
@@ -288,10 +318,42 @@ class Runner:
                 meta["state"] = "aborted"
             meta["last_process"] = {
                 **(meta.get("last_process") or {}),
-                "exit_code": rc,
+                "seq": handle.seq,
+                "kind": handle.kind,
+                "exit_code": handle.exit_code,
                 "finished_at": handle.finished_at,
             }
             self.store.save_round(handle.round_id, meta)
+
+    def _settle_fallback(self, handle: ProcessHandle, exc: Exception) -> None:
+        """结算自身出错时的兜底：至少把轮次落到可续跑的 aborted。"""
+        with self._lock:
+            try:
+                meta = self.store.load_round(handle.round_id)
+            except Exception:  # noqa: BLE001
+                return
+            if meta.get("state") == "running":
+                meta["state"] = "aborted"
+                meta["last_process"] = {
+                    **(meta.get("last_process") or {}),
+                    "seq": handle.seq,
+                    "kind": handle.kind,
+                    "exit_code": handle.exit_code,
+                    "finished_at": handle.finished_at,
+                    "settle_error": repr(exc),
+                }
+                self.store.save_round(handle.round_id, meta)
+            try:
+                self.store.append_event(
+                    handle.round_id,
+                    {
+                        "event": "settle_failed",
+                        "seq": handle.seq,
+                        "error": repr(exc),
+                    },
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
     def _terminate(self, proc: subprocess.Popen) -> None:
         try:
